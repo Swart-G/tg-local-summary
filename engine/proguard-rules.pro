@@ -1,0 +1,3 @@
+-keep class dev.local.summary.SummaryEngine { public *; }
+-keep class kotlinx.coroutines.android.AndroidDispatcherFactory { *; }
+-keep class kotlinx.coroutines.android.AndroidExceptionPreHandler { *; }

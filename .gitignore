@@ -1,0 +1,10 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+__pycache__/
+*.pyc
+/artifacts/*
+!/artifacts/local_summary.plugin
+!/artifacts/local_summary.plugin.sha256
+!/artifacts/validation.json

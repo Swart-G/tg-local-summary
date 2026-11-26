@@ -1,0 +1,150 @@
+"""Temporary synthetic-only phone test. Does not inspect, send, or mark Telegram messages."""
+__id__ = "local_summary_probe"
+__name__ = "Local summary synthetic test"
+__version__ = "0.1.0"
+
+import json
+import os
+import re
+import uuid
+from base_plugin import BasePlugin
+from android_utils import run_on_ui_thread
+from java import jarray, dynamic_proxy
+from java.lang import Object, Runnable
+from android.content import Context
+from android.os import Handler, Looper, Messenger, Message, SystemClock
+from android.util import Log
+from org.telegram.messenger import ApplicationLoader
+
+
+class ProbeReply(dynamic_proxy(Handler.Callback)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+    def handleMessage(self, *args):
+        event = next((item for item in args if isinstance(item, Message)), None)
+        if event is not None:
+            self.callback(event)
+        return True
+
+
+class ProbeCall(dynamic_proxy(Runnable)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+    def run(self, *args):
+        self.callback()
+
+
+class SummaryProbe(BasePlugin):
+    def on_plugin_load(self):
+        self.engine, self.paths, self.reports = None, [], []
+        run_on_ui_thread(self.begin)
+
+    def report(self, **data):
+        Log.i("LocalSummaryProbe", json.dumps(data, ensure_ascii=False))
+
+    def begin(self):
+        try:
+            context = ApplicationLoader.applicationContext
+            self.engine = SummaryLoader(context)
+            self.callback = ProbeReply(self.event)
+            self.handler = Handler(Looper.getMainLooper(), self.callback)
+            self.reply = Messenger(self.handler)
+            self.timer = ProbeCall(lambda: self.fail("TIMEOUT"))
+            self.root = os.path.join(str(context.getCacheDir().getAbsolutePath()), "local_summary")
+            os.makedirs(self.root, mode=0o700, exist_ok=True)
+            self.phases = ["status", "short", "missing", "cancel", "long"]
+            self.next()
+        except Exception as error:
+            self.fail(type(error).__name__ + ": " + str(error))
+
+    def next(self):
+        if not self.phases:
+            self.report(suite="PASS", reports=self.reports)
+            self.close()
+            return
+        self.phase = self.phases.pop(0)
+        self.token = str(uuid.uuid4())
+        self.sequence, self.parts, self.busy = 0, 0, False
+        self.began = int(SystemClock.elapsedRealtime())
+        self.handler.postDelayed(self.timer, 240_000)
+        path = os.path.join(self.root, self.token + ".json")
+        self.paths.append(path)
+        if self.phase not in ("status", "missing"):
+            if self.phase == "long":
+                blocks = [dict(label=f"[{i}] Участник {i % 5}", text=
+                    f"Обсуждаем встречу команды. Пункт {i}: участник подготовит доклад о районе {i}. "
+                    "Обсуждение ещё продолжается, утверждённого бюджета нет. Нужно уточнить даты и проверить оборудование.")
+                    for i in range(1, 81)]
+                blocks.append(dict(label="[81] Анна", text="Решено: встречаемся 18 января в 15:00. Иван отвечает за проектор, Мария за список участников."))
+            else:
+                blocks = [dict(label="[1] Анна", text="Встреча состоится 18 января в 15:00 в библиотеке."),
+                    dict(label="[2] Иван, ответ на [1]", text="Согласен. Я принесу проектор."),
+                    dict(label="[3] Мария", text="Я подготовлю список участников до 17 января. Бюджет пока не согласован.")]
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w") as out:
+                json.dump(blocks, out, ensure_ascii=False)
+        self.report(phase=self.phase, state="START")
+        self.engine.start(self.token, path, self.reply, probe=self.phase == "status")
+
+    def event(self, event):
+        try:
+            data, kind = event.getData(), int(event.what)
+            token = str(data.getString("request_id", ""))
+            error, text = str(data.getString("error", "")), str(data.getString("text", ""))
+            if token == "busy-test":
+                assert kind == 104 and error == "BUSY", (kind, error)
+                self.busy = True
+                return
+            assert token == self.token
+            sequence = int(data.getInt("sequence", 0))
+            assert sequence > self.sequence
+            self.sequence = sequence
+            if kind == 101:
+                self.report(phase=self.phase, state=text)
+                if "Обрабатываю часть" in text:
+                    self.parts += 1
+                if self.phase == "cancel":
+                    self.engine.cancel(self.token)
+                if self.phase == "long" and not getattr(self, "busy_sent", False):
+                    self.busy_sent = True
+                    self.engine.start("busy-test", "", self.reply)
+                return
+            if self.phase == "status":
+                assert kind == 103, (kind, error)
+                self.report(model_status=text)
+                assert text.startswith("Gemini Nano доступна на устройстве."), "MODEL_NOT_READY"
+            elif self.phase == "missing":
+                assert kind == 104 and error == "INVALID_INPUT_FILE", (kind, error)
+            elif self.phase == "cancel":
+                assert kind == 105, (kind, error)
+            else:
+                assert kind == 103 and len(text) > 30 and re.search("[А-Яа-я]", text), (kind, error, text)
+                self.report(phase=self.phase, synthetic_summary=text)
+                if self.phase == "long":
+                    assert self.parts >= 2 and self.busy, (self.parts, self.busy)
+            elapsed = int(SystemClock.elapsedRealtime()) - self.began
+            self.reports.append(dict(phase=self.phase, elapsedMs=elapsed, parts=self.parts))
+            self.handler.removeCallbacks(self.timer)
+            self.handler.postDelayed(ProbeCall(self.next), 300)
+        except Exception as error:
+            self.fail(type(error).__name__ + ": " + str(error))
+
+    def fail(self, error):
+        self.report(suite="FAIL", error=error)
+        self.close()
+
+    def close(self):
+        if hasattr(self, "handler"):
+            self.handler.removeCallbacks(self.timer)
+        if self.engine:
+            engine, self.engine = self.engine, None
+            engine.close()
+        for path in self.paths:
+            if os.path.exists(path):
+                os.unlink(path)
+        self.paths = []
+
+    def on_plugin_unload(self):
+        run_on_ui_thread(self.close)

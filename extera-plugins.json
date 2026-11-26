@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "Локальная сводка",
+  "description": "Суммаризация непрочитанных сообщений и переписок на Android.",
+  "plugins": [
+    {
+      "id": "local_summary",
+      "name": "Локальная сводка",
+      "version": "0.2.0",
+      "description": "Сводка непрочитанных и больших переписок на телефоне через Gemini Nano.",
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.4.3",
+      "category": [
+        "chat",
+        "integrations"
+      ],
+      "file": "artifacts/local_summary.plugin",
+      "sha256": "1611c4a659054c6b7336ed53d5cb70b1ad94f0681744b4ef48cc974c5bb7309c",
+      "size": 760067
+    }
+  ]
+}

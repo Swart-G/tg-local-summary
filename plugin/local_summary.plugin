@@ -1,0 +1,820 @@
+"""AyuGram Full: bounded Telegram history -> embedded on-device Gemini Nano -> private dialog."""
+__id__ = "local_summary"
+__name__ = "Локальная сводка"
+__description__ = "Сводка непрочитанных и больших переписок на телефоне через Gemini Nano."
+__version__ = "0.2.0"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = ["chat", "integrations"]
+
+import json
+import os
+import re
+import uuid
+from datetime import datetime
+from base_plugin import BasePlugin, MethodHook, MenuItemData, MenuItemType
+from hook_utils import find_class, get_private_field
+from android_utils import run_on_ui_thread
+from client_utils import get_last_fragment, run_on_queue
+from ui.alert import AlertDialogBuilder
+from java import dynamic_proxy, jarray
+from java.lang import Object, Runnable, System
+from android.content import Context, ClipData
+from android.os import Handler, Looper, Messenger, Message, Process
+from android.text import SpannableStringBuilder
+from android.text.style import StyleSpan
+from android.content.res import ColorStateList
+from android.view import View
+from android.graphics import Typeface
+from android.widget import Toast, TextView, ScrollView, LinearLayout, RadioGroup, RadioButton
+from org.telegram.messenger import ApplicationLoader, MessagesController, UserConfig, AndroidUtilities
+from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
+from org.telegram.ui.ActionBar import Theme
+
+
+class SummaryHook(MethodHook):
+    def __init__(self, before=None, after=None):
+        self.before, self.after = before, after
+
+    def before_hooked_method(self, param):
+        if self.before:
+            self.before(param.thisObject)
+
+    def after_hooked_method(self, param):
+        if self.after:
+            self.after(param.thisObject)
+
+
+class SummaryCall(dynamic_proxy(Runnable)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def run(self, *args):
+        self.callback()
+
+
+class SummaryClick(dynamic_proxy(View.OnClickListener)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def onClick(self, *args):
+        self.callback()
+
+
+class SummaryReply(dynamic_proxy(Handler.Callback)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def handleMessage(self, *args):
+        event = next((arg for arg in args if isinstance(arg, Message)), None)
+        if event is not None:
+            self.callback(event)
+        return True
+
+
+class HistoryReply(dynamic_proxy(RequestDelegate)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def run(self, *args):
+        response, error = args[-2:]
+        run_on_ui_thread(lambda: self.callback(response, error))
+
+
+class LocalSummaryPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.active, self.pending, self.engine = True, None, None
+        self.snapshots, self.results = {}, {}
+        self.store = SummaryStore(os.path.join(str(ApplicationLoader.applicationContext
+            .getNoBackupFilesDir().getAbsolutePath()), "local_summary"))
+        self.main = Handler(Looper.getMainLooper())
+        chat = find_class("org.telegram.ui.ChatActivity")
+        if not chat:
+            raise RuntimeError("Версия клиента не поддерживает локальную сводку")
+        hooks = self.hook_all_methods(chat, "onFragmentCreate", SummaryHook(before=self._capture))
+        if not hooks:
+            raise RuntimeError("Не удалось сохранить начало непрочитанных сообщений")
+        self.hook_all_methods(chat, "onFragmentDestroy", SummaryHook(before=self._destroy))
+        self.add_menu_item(MenuItemData(menu_type=MenuItemType.CHAT_ACTION_MENU,
+            text="Сводка сообщений", icon="msg_info", on_click=self._menu))
+        self.add_menu_item(MenuItemData(menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
+            text="Сводка начиная отсюда", icon="msg_info", on_click=self._from_message))
+        # Remove only this plugin's abandoned input files after a process death.
+        run_on_queue(self._clean_inputs)
+
+    def on_plugin_unload(self):
+        self.active = False
+        self._cancel()
+        if self.engine:
+            engine, self.engine = self.engine, None
+            run_on_ui_thread(engine.close)
+        self.snapshots.clear()
+        self.results.clear()
+
+    def _notice(self, text):
+        run_on_ui_thread(lambda: Toast.makeText(ApplicationLoader.applicationContext,
+            text, Toast.LENGTH_LONG).show())
+
+    def _diagnostic(self, where, error):
+        import traceback
+        frames = ";".join(f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__))
+        self.log(f"local_summary {where}: {type(error).__name__} at {frames}")
+
+    @staticmethod
+    def _identity(fragment):
+        return int(System.identityHashCode(fragment))
+
+    @staticmethod
+    def _key(snapshot):
+        return (snapshot.account, snapshot.user, snapshot.dialog, snapshot.topic)
+
+    def _snapshot(self, fragment, creating=False):
+        account = int(fragment.getCurrentAccount())
+        args = fragment.getArguments()
+        if args and (args.getInt("enc_id", 0) or args.getInt("chatMode", 0)):
+            raise ValueError("Секретные чаты и специальные режимы пока не поддерживаются")
+        dialog = int(fragment.getDialogId())
+        if not dialog and args:
+            dialog = int(args.getLong("user_id", 0)) or -int(args.getLong("chat_id", 0))
+        if not dialog:
+            raise ValueError("Откройте обычный чат или группу")
+        topic = int(fragment.getTopicId())
+        thread = int(get_private_field(fragment, "threadMessageId") or 0)
+        if thread and not topic:
+            raise ValueError("Ветки комментариев пока не поддерживаются; откройте сам чат")
+        controller = MessagesController.getInstance(account)
+        state = (controller.getTopicsController().findTopic(-dialog, topic) if topic
+                 else controller.dialogs_dict.get(dialog))
+        user = int(UserConfig.getInstance(account).getClientUserId())
+        if not user:
+            raise ValueError("Сначала войдите в аккаунт")
+        return UnreadSnapshot(account, user, dialog, topic,
+            int(state.read_inbox_max_id) if state else 0,
+            max(0, int(state.top_message)) if state else 0,
+            max(0, int(state.unread_count)) if state else 0)
+
+    def _capture(self, fragment):
+        if not self.active:
+            return
+        try:
+            self.snapshots[self._identity(fragment)] = self._snapshot(fragment, creating=True)
+        except Exception:
+            # Unsupported screens do not interfere with opening the original chat.
+            pass
+
+    def _destroy(self, fragment):
+        self.snapshots.pop(self._identity(fragment), None)
+        if self.pending and self.pending["fragment"] == fragment:
+            self._cancel()
+
+    def _fragment(self, context):
+        fragment = context.get("fragment") or get_last_fragment()
+        if not fragment or not fragment.getParentActivity():
+            raise ValueError("Сначала откройте чат")
+        return fragment
+
+    def _menu(self, context):
+        try:
+            fragment = self._fragment(context)
+            current = self._snapshot(fragment)
+            saved = self.snapshots.get(self._identity(fragment), current)
+            if self._key(saved) != self._key(current):
+                saved = current
+            if self.pending:
+                if self._key(self.pending["snapshot"]) == self._key(current):
+                    self._show_progress()
+                else:
+                    self._notice("Сводка уже обрабатывается в другом чате")
+                return
+            unread = saved if saved.count > 0 else current
+            choices = []
+            if unread.count > 0:
+                choices.append((f"Непрочитанные: {unread.count}", unread, "unread", None))
+            for count in (100, 500, 1000):
+                choices.append((f"Последние {count} сообщений", current, "latest", count))
+            self._compose(fragment, choices, unread.count == 0)
+        except Exception as error:
+            self._diagnostic("menu", error)
+            self._notice(str(error) if isinstance(error, ValueError) else "Не удалось открыть меню сводки")
+
+    def _from_message(self, context):
+        try:
+            fragment = self._fragment(context)
+            snapshot = self._snapshot(fragment)
+            message = context.get("message")
+            if (not message or int(message.currentAccount) != snapshot.account
+                    or int(message.getDialogId()) != snapshot.dialog or int(message.getId()) <= 0):
+                raise ValueError("Выберите отправленное сообщение в текущем чате")
+            self._choose_detail(fragment, snapshot, "from", int(message.getId()))
+        except Exception as error:
+            self._notice(str(error) if isinstance(error, ValueError) else "Не удалось выбрать начало переписки")
+
+    def _choose_detail(self, fragment, snapshot, mode, value=None):
+        self._compose(fragment, [("Начиная с выбранного сообщения", snapshot, mode, value)])
+
+    @staticmethod
+    def _color(name, fallback="key_dialogTextBlack"):
+        return Theme.getColor(getattr(Theme, name, getattr(Theme, fallback)))
+
+    def _column(self, activity, padding=20):
+        view = LinearLayout(activity)
+        view.setOrientation(LinearLayout.VERTICAL)
+        pad = AndroidUtilities.dp(padding)
+        view.setPadding(pad, 0, pad, AndroidUtilities.dp(8))
+        return view
+
+    def _label(self, activity, text, secondary=False):
+        view = TextView(activity)
+        view.setText(text)
+        view.setTextSize(14 if secondary else 16)
+        view.setTextColor(self._color("key_dialogTextGray2" if secondary else "key_dialogTextBlack"))
+        view.setPadding(0, AndroidUtilities.dp(8), 0, AndroidUtilities.dp(8))
+        view.setLineSpacing(AndroidUtilities.dp(2), 1.0)
+        return view
+
+    def _action(self, activity, text, callback, danger=False):
+        view = self._label(activity, text)
+        view.setTextColor(self._color("key_text_RedBold" if danger else "key_dialogTextBlue"))
+        view.setMinHeight(AndroidUtilities.dp(48))
+        view.setGravity(16)
+        view.setBackground(Theme.createSelectorDrawable(self._color("key_dialogButtonSelector"), 2))
+        view.setOnClickListener(SummaryClick(callback))
+        view.setContentDescription(text)
+        return view
+
+    def _radios(self, activity, labels, horizontal=False):
+        group = RadioGroup(activity)
+        group.setOrientation(LinearLayout.HORIZONTAL if horizontal else LinearLayout.VERTICAL)
+        for index, label in enumerate(labels):
+            button = RadioButton(activity)
+            button.setId(index + 1)
+            button.setText(label)
+            button.setTextSize(16)
+            button.setTextColor(self._color("key_dialogTextBlack"))
+            button.setButtonTintList(ColorStateList.valueOf(self._color("key_dialogTextBlue")))
+            button.setMinHeight(AndroidUtilities.dp(48))
+            if horizontal:
+                group.addView(button, LinearLayout.LayoutParams(0, -2, 1.0))
+            else:
+                group.addView(button, LinearLayout.LayoutParams(-1, -2))
+        group.check(1)
+        return group
+
+    def _compose(self, fragment, choices, no_unread=False):
+        activity = fragment.getParentActivity()
+        builder = AlertDialogBuilder(activity)
+        builder.set_title("Сводка сообщений")
+        column = self._column(activity)
+        column.addView(self._label(activity, "Обработка и сохранение на телефоне", True))
+        column.addView(self._label(activity, "Непрочитанных нет. Выберите последние сообщения." if no_unread
+                                   else "Какие сообщения включить", True))
+        ranges = self._radios(activity, [choice[0] for choice in choices])
+        column.addView(ranges)
+        column.addView(self._label(activity, "Формат сводки", True))
+        detail = self._radios(activity, ["Кратко", "Подробно"], horizontal=True)
+        column.addView(detail)
+        def leave(callback):
+            builder.dismiss()
+            callback()
+        column.addView(self._action(activity, "Сохранённые сводки", lambda:
+            leave(lambda: self._history(fragment))))
+        column.addView(self._action(activity, "Проверить модель", lambda:
+            leave(lambda: self._begin(fragment, choices[0][1], "probe"))))
+        scroll = ScrollView(activity)
+        scroll.addView(column)
+        builder.set_view(scroll)
+        def start(*_):
+            choice = choices[int(ranges.getCheckedRadioButtonId()) - 1]
+            self._begin(fragment, choice[1], choice[2], choice[3],
+                        int(detail.getCheckedRadioButtonId()) == 2)
+        builder.set_positive_button("Создать", start)
+        builder.set_negative_button("Закрыть", lambda *_: None)
+        builder.show()
+
+    def _store_task(self, fragment, key, work, done):
+        # Disk operations never block the UI; do not display another account's archive.
+        def worker():
+            try:
+                value, error = work(), None
+            except Exception as failure:
+                value, error = None, failure
+            def complete():
+                if not self.active:
+                    return
+                try:
+                    if self._key(self._snapshot(fragment)) != key or get_last_fragment() != fragment:
+                        return
+                    if error:
+                        self._diagnostic("archive", error)
+                        self._notice("Не удалось открыть или изменить архив сводок. Попробуйте ещё раз.")
+                    else:
+                        done(value)
+                except Exception as failure:
+                    self._diagnostic("archive_ui", failure)
+                    self._notice("Не удалось открыть архив сводок")
+            run_on_ui_thread(complete)
+        run_on_queue(worker)
+
+    @staticmethod
+    def _summary_meta(result):
+        date = datetime.fromtimestamp(result.get("created", 0)).strftime("%d.%m.%Y, %H:%M")
+        detail = "подробно" if result.get("detailed") else "кратко"
+        return f'{date} · {result.get("count", 0)} сообщений · {detail}'
+
+    def _history(self, fragment, page=0):
+        key = self._key(self._snapshot(fragment))
+        self._store_task(fragment, key, lambda: self.store.list(key),
+                         lambda data: self._history_view(fragment, key, data, page))
+
+    def _history_view(self, fragment, key, data, page):
+        records, damaged = data
+        page = min(page, max(0, (len(records) - 1) // 20))
+        activity = fragment.getParentActivity()
+        builder = AlertDialogBuilder(activity)
+        builder.set_title("Сохранённые сводки")
+        column = self._column(activity)
+        column.addView(self._label(activity, f"В этом чате: {len(records)}" if records else
+            "Здесь появятся готовые сводки этого чата. Они сохраняются автоматически.", True))
+        if damaged:
+            column.addView(self._label(activity, f"Не удалось прочитать записей: {damaged}", True))
+        def open_record(identity):
+            builder.dismiss()
+            self._store_task(fragment, key, lambda: self.store.load(key, identity),
+                             lambda result: self._show_result(fragment, result))
+        for result in records[page * 20:(page + 1) * 20]:
+            row = self._column(activity, 0)
+            row.addView(self._label(activity, result["title"]))
+            row.addView(self._label(activity, self._summary_meta(result), True))
+            row.setBackground(Theme.createSelectorDrawable(self._color("key_dialogButtonSelector"), 2))
+            row.setOnClickListener(SummaryClick(lambda identity=result["id"]: open_record(identity)))
+            column.addView(row)
+        def change_page(offset):
+            builder.dismiss()
+            self._history(fragment, page + offset)
+        if page > 0:
+            column.addView(self._action(activity, "Более новые", lambda: change_page(-1)))
+        if (page + 1) * 20 < len(records):
+            column.addView(self._action(activity, "Более ранние", lambda: change_page(1)))
+        fallback = self.results.get(key)
+        if fallback and not fallback.get("id"):
+            column.addView(self._action(activity, "Несохранённая сводка", lambda:
+                (builder.dismiss(), self._show_result(fragment, fallback))))
+        scroll = ScrollView(activity)
+        scroll.addView(column)
+        builder.set_view(scroll)
+        builder.set_positive_button("Закрыть", lambda *_: None)
+        builder.show()
+
+    def _begin(self, fragment, snapshot, mode, value=None, detailed=False):
+        if not self.active or self.pending:
+            self._notice("Дождитесь текущей сводки или отмените её")
+            return
+        if int(UserConfig.getInstance(snapshot.account).getClientUserId()) != snapshot.user:
+            self._notice("Аккаунт изменился. Откройте меню заново")
+            return
+        lower = snapshot.read_max if mode == "unread" else max(0, value - 1) if mode == "from" else 0
+        token = str(uuid.uuid4())
+        window = HistoryWindow(lower, snapshot.top, value if mode == "latest" else None)
+        callback = SummaryReply(self._event)
+        handler = Handler(Looper.getMainLooper(), callback)
+        self.pending = dict(token=token, snapshot=snapshot, fragment=fragment, mode=mode,
+            window=window, detailed=detailed, callback=callback, handler=handler,
+            reply=Messenger(handler), sequence=0, request=0, delegate=None, path=None,
+            dialog=None, text_view=None, timeout=None, names={}, cached={}, status="Начинаю…")
+        try:
+            self._show_progress()
+            if mode == "probe":
+                self._run_engine(token)
+            else:
+                # Use already available local voice transcripts without triggering ASR/downloads.
+                loaded = get_private_field(fragment, "messages")
+                if loaded:
+                    for index in range(loaded.size()):
+                        message = loaded.get(index)
+                        if message and int(message.getDialogId()) == snapshot.dialog:
+                            owner = message.messageOwner
+                            if owner.voiceTranscriptionFinal and owner.voiceTranscription:
+                                self.pending["cached"][int(message.getId())] = str(owner.voiceTranscription)
+                self._fetch(token)
+        except Exception as error:
+            self._diagnostic("begin", error)
+            self._fail(token, "Не удалось начать сводку: версия клиента несовместима")
+
+    def _alive(self, token):
+        p = self.pending
+        return bool(self.active and p and p["token"] == token and
+            int(UserConfig.getInstance(p["snapshot"].account).getClientUserId()) == p["snapshot"].user)
+
+    def _arm(self, token, milliseconds, text):
+        p = self.pending
+        if p["timeout"]:
+            self.main.removeCallbacks(p["timeout"])
+        p["timeout"] = SummaryCall(lambda: self._fail(token, text))
+        self.main.postDelayed(p["timeout"], milliseconds)
+
+    def _fetch(self, token):
+        if not self._alive(token):
+            self._cancel_if(token)
+            return
+        p = self.pending
+        snapshot, window = p["snapshot"], p["window"]
+        request = TLRPC.TL_messages_getReplies() if snapshot.topic else TLRPC.TL_messages_getHistory()
+        request.peer = MessagesController.getInstance(snapshot.account).getInputPeer(snapshot.dialog)
+        if snapshot.topic:
+            request.msg_id = snapshot.topic
+        request.offset_id = window.cursor
+        request.limit = 100
+        request.min_id = window.lower
+        request.max_id = window.upper + 1 if window.upper else 0
+        request.offset_date, request.add_offset, request.hash = 0, 0, 0
+        delegate = HistoryReply(lambda response, error: self._page(token, response, error))
+        p["delegate"] = delegate
+        self._status(f"Загружаю сообщения: {len(window.messages)}…")
+        self._arm(token, 60_000, "Telegram не ответил при загрузке истории. Повторите позже.")
+        p["request"] = int(ConnectionsManager.getInstance(snapshot.account).sendRequest(request, delegate))
+
+    def _page(self, token, response, error):
+        if not self._alive(token):
+            self._cancel_if(token)
+            return
+        p = self.pending
+        p["request"], p["delegate"] = 0, None
+        if error or not response or not hasattr(response, "messages"):
+            self._fail(token, "Не удалось получить историю Telegram. Проверьте соединение и доступ к чату.")
+            return
+        try:
+            names = p["names"]
+            for field, kind in (("users", "user_id"), ("chats", "chat_id")):
+                items = getattr(response, field, None)
+                if items:
+                    for i in range(items.size()):
+                        item = items.get(i)
+                        name = (str(item.first_name or "") + " " + str(item.last_name or "")).strip() if kind == "user_id" else str(item.title or "")
+                        names[(kind, int(item.id))] = name or "Участник"
+                        if kind == "chat_id":
+                            names[("channel_id", int(item.id))] = name or "Канал"
+            page = []
+            for i in range(response.messages.size()):
+                message = response.messages.get(i)
+                author = "Участник"
+                peer = message.from_id or message.peer_id
+                if peer:
+                    for kind in ("user_id", "chat_id", "channel_id"):
+                        sender = int(getattr(peer, kind, 0))
+                        if sender:
+                            author = names.get((kind, sender), f"Участник {sender}")
+                            break
+                text = str(message.message or "")
+                transcript = p["cached"].get(int(message.id))
+                if transcript and not text:
+                    text = "[Локальная расшифровка голосового] " + transcript
+                media = message.media
+                if media and getattr(media, "poll", None):
+                    question = media.poll.question
+                    text += "\n[Опрос] " + str(getattr(question, "text", question))
+                reply = message.reply_to
+                page.append(dict(id=int(message.id), date=int(message.date), author=author,
+                    text=text, reply=int(reply.reply_to_msg_id) if reply else 0,
+                    service=bool(message.action)))
+            p["window"].accept(page)
+            if len(p["window"].messages) > 50_000:
+                self._fail(token, "В диапазоне больше 50 000 сообщений. Выберите более позднее начало через меню сообщения.")
+            elif p["window"].done:
+                self._prepare(token)
+            else:
+                # Yield to the UI; do not recurse or flood Telegram with concurrent requests.
+                self.main.postDelayed(SummaryCall(lambda: self._fetch(token)), 150)
+        except Exception as error:
+            self._diagnostic("history", error)
+            self._fail(token, "Не удалось разобрать историю; сводка не составлена из неполного диапазона")
+
+    def _prepare(self, token):
+        p = self.pending
+        self._status("Подготавливаю текст на телефоне…")
+        self._arm(token, 120_000, "Подготовка переписки заняла слишком много времени")
+        messages = p["window"].chronological()
+        def work():
+            path = None
+            try:
+                blocks, skipped = source_blocks(messages)
+                if not blocks:
+                    run_on_ui_thread(lambda: self._fail(token, "В выбранном диапазоне нет доступного текста или готовых расшифровок"))
+                    return
+                payload = json.dumps(blocks, ensure_ascii=False).encode("utf-8")
+                if len(payload) > 32_000_000:
+                    raise ValueError("INPUT_TOO_LARGE")
+                root = self._input_root()
+                os.makedirs(root, mode=0o700, exist_ok=True)
+                path = os.path.join(root, token + ".json")
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "wb") as output:
+                    output.write(payload)
+                ids = {m["id"]: f'[{m["id"]}] {m["author"]}: {m["text"][:70]}'
+                       for m in messages if m["text"].strip() and not m["service"]}
+                run_on_ui_thread(lambda: self._prepared(token, path, skipped, ids, len(blocks)))
+            except Exception:
+                if path:
+                    self._unlink(path)
+                run_on_ui_thread(lambda: self._fail(token, "Не удалось подготовить текст. Возможно, диапазон слишком большой."))
+        run_on_queue(work)
+
+    def _prepared(self, token, path, skipped, ids, count):
+        if not self._alive(token):
+            self._unlink(path)
+            self._cancel_if(token)
+            return
+        self.pending.update(path=path, skipped=skipped, ids=ids, text_count=count)
+        self._run_engine(token)
+
+    def _run_engine(self, token):
+        if not self._alive(token):
+            self._cancel_if(token)
+            return
+        try:
+            if not self.engine:
+                self.engine = SummaryLoader(ApplicationLoader.applicationContext)
+            p = self.pending
+            self._arm(token, 1_800_000, "Сводка заняла больше 30 минут. Выберите меньший диапазон.")
+            self.engine.start(token, p["path"] or "", p["reply"], p["detailed"], p["mode"] == "probe")
+        except Exception:
+            self._fail(token, "Не удалось загрузить встроенный движок Gemini Nano")
+
+    def _event(self, event):
+        p = self.pending
+        if not p or int(event.sendingUid) != int(Process.myUid()):
+            return
+        data = event.getData()
+        token = str(data.getString("request_id", ""))
+        if token != p["token"] or not self._alive(token):
+            self._cancel_if(token)
+            return
+        sequence = int(data.getInt("sequence", 0))
+        if sequence <= p["sequence"]:
+            return
+        p["sequence"] = sequence
+        if int(event.what) == 101:
+            self._status(str(data.getString("text", "Обрабатываю…")))
+        elif int(event.what) == 103:
+            text = str(data.getString("text", ""))
+            if not text.strip():
+                self._fail(token, "Модель вернула пустую сводку")
+                return
+            fragment, snapshot = p["fragment"], p["snapshot"]
+            if p["mode"] == "probe":
+                self._release()
+                self._text_dialog(fragment, "Локальная модель", text)
+                return
+            messages = p["window"].chronological()
+            first, last = messages[0]["id"], messages[-1]["id"]
+            skipped = p["skipped"]
+            title = "Сводка непрочитанных" if p["mode"] == "unread" else "Сводка сообщений"
+            header = (f'Сообщений: {len(messages)}, с текстом: {p["text_count"]}. Диапазон: [{first}]–[{last}].\n'
+                f'Без доступного текста: {skipped["media"]}; служебных: {skipped["service"]}.\n\n')
+            refs = set(int(mid) for mid in re.findall(r"\[(\d+)\]", text))
+            sources = {mid: label for mid, label in p["ids"].items() if mid in refs}
+            result = dict(title=title, text=header + text, body=text, coverage=header.strip(),
+                sources=sources, key=self._key(snapshot), count=len(messages), detailed=p["detailed"])
+            self._status("Сохраняю сводку…")
+            # Completion is final: duplicate engine events cannot enqueue a second save.
+            p["sequence"] = 2147483647
+            def save():
+                try:
+                    stored, error = self.store.save(result), None
+                except Exception as failure:
+                    stored, error = result, failure
+                run_on_ui_thread(lambda: self._saved(token, fragment, snapshot, stored, error))
+            run_on_queue(save)
+        elif int(event.what) == 104:
+            self._fail(token, self._error(str(data.getString("error", "ENGINE_ERROR"))))
+        elif int(event.what) == 105:
+            self._cancel_if(token)
+
+    def _saved(self, token, fragment, snapshot, result, error):
+        if not self._alive(token):
+            return
+        if result.get("id"):
+            self.results.pop(self._key(snapshot), None)
+        else:
+            self.results[self._key(snapshot)] = result
+        self._release()
+        if error:
+            self._diagnostic("save", error)
+            self._notice("Сводка готова, но не сохранена. Освободите место и нажмите «Сохранить снова».")
+        if self._is_visible(fragment, snapshot):
+            self._show_result(fragment, result)
+        else:
+            self._notice("Сводка готова. Откройте сохранённые сводки в исходном чате.")
+
+    @staticmethod
+    def _error(code):
+        errors = {
+            "MODEL_UNAVAILABLE": "Gemini Nano недоступна для прямых запросов. Обновите AICore и проверьте доступность модели в меню.",
+            "MODEL_DOWNLOADING": "AICore ещё загружает модель. Повторите после загрузки.",
+            "MODEL_DOWNLOAD_FAILED": "AICore не смог загрузить модель. Проверьте интернет для первоначальной загрузки.",
+            "OUTPUT_TRUNCATED": "Модель оборвала ответ по своему лимиту. Готовая сводка не сохранена; попробуйте краткий вариант или меньший диапазон.",
+            "MODEL_STOPPED": "Модель остановила генерацию. Попробуйте меньший диапазон.",
+            "MODEL_TIMEOUT": "Локальная модель не ответила вовремя. Оставьте AyuGram на экране и повторите.",
+            "SUMMARY_DID_NOT_CONVERGE": "Слишком много данных для итоговой сводки. Выберите меньший диапазон.",
+            "BUSY": "Движок ещё занят предыдущим запросом. Повторите через несколько секунд.",
+        }
+        if code.startswith("GENAI_27_"):
+            return "AICore исчерпал лимит расхода батареи для приложения. Повторите позже или выберите меньший диапазон."
+        if code.startswith("GENAI_30_"):
+            return "AICore заблокировал работу в фоне. Оставьте AyuGram на экране и повторите."
+        return errors.get(code, "Ошибка локальной модели: " + code)
+
+    def _status(self, text):
+        if self.pending:
+            self.pending["status"] = text
+            if self.pending["text_view"]:
+                self.pending["text_view"].setText(text)
+
+    def _show_progress(self):
+        p = self.pending
+        if p["dialog"]:
+            return
+        activity = p["fragment"].getParentActivity()
+        view = self._text_view(activity, p["status"])
+        builder = AlertDialogBuilder(activity)
+        builder.set_title("Сводка на телефоне")
+        builder.set_view(view)
+        token = p["token"]
+        builder.set_negative_button("Отмена", lambda *_: self._cancel_if(token))
+        builder.set_positive_button("Свернуть", lambda *_: self._hide_progress(token))
+        builder.show()
+        builder.set_cancelable(False)
+        p.update(dialog=builder, text_view=view)
+
+    def _hide_progress(self, token):
+        if self.pending and self.pending["token"] == token:
+            dialog = self.pending["dialog"]
+            self.pending.update(dialog=None, text_view=None)
+            if dialog:
+                dialog.dismiss()
+
+    @staticmethod
+    def _text_view(activity, text):
+        view = TextView(activity)
+        # Render only basic bold emphasis; never turn model output into HTML or external links.
+        rich = SpannableStringBuilder()
+        cursor = 0
+        for match in re.finditer(r"\*\*(.+?)\*\*", text):
+            rich.append(text[cursor:match.start()])
+            start = rich.length()
+            rich.append(match.group(1))
+            rich.setSpan(StyleSpan(Typeface.BOLD), start, rich.length(), 33)
+            cursor = match.end()
+        rich.append(text[cursor:])
+        view.setText(rich)
+        view.setTextSize(16)
+        view.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+        pad = AndroidUtilities.dp(20)
+        view.setPadding(pad, pad, pad, pad)
+        view.setTextIsSelectable(True)
+        return view
+
+    def _text_dialog(self, fragment, title, text):
+        builder = AlertDialogBuilder(fragment.getParentActivity())
+        builder.set_title(title)
+        builder.set_message(text)
+        builder.set_positive_button("Закрыть", lambda *_: None)
+        builder.show()
+
+    def _show_result(self, fragment, result):
+        try:
+            current = self._snapshot(fragment)
+            if self._key(current) != result["key"]:
+                return
+            activity = fragment.getParentActivity()
+            builder = AlertDialogBuilder(activity)
+            builder.set_title(result["title"])
+            column = self._column(activity)
+            column.addView(self._label(activity, ("Сохранено на телефоне\n" + self._summary_meta(result))
+                if result.get("id") else "Не сохранено на телефоне", True))
+            body = self._text_view(activity, result.get("body", result["text"]))
+            body.setPadding(0, AndroidUtilities.dp(12), 0, AndroidUtilities.dp(12))
+            body.setLineSpacing(AndroidUtilities.dp(4), 1.0)
+            column.addView(body)
+            if result.get("coverage"):
+                column.addView(self._label(activity, result["coverage"], True))
+            column.addView(self._action(activity, "Копировать сводку", lambda: self._copy(result["text"])))
+            if result["sources"]:
+                column.addView(self._action(activity, f'Исходные сообщения: {len(result["sources"])}', lambda:
+                    (builder.dismiss(), self._sources(fragment, result))))
+            if result.get("id"):
+                column.addView(self._action(activity, "Удалить сводку", lambda:
+                    self._confirm_delete(fragment, result, builder), danger=True))
+            else:
+                column.addView(self._action(activity, "Сохранить снова", lambda:
+                    self._store_task(fragment, result["key"], lambda: self.store.save(result),
+                        lambda saved: (self.results.pop(result["key"], None), builder.dismiss(),
+                                       self._show_result(fragment, saved)))))
+            scroll = ScrollView(activity)
+            scroll.addView(column)
+            builder.set_view(scroll)
+            builder.set_positive_button("Закрыть", lambda *_: None)
+            builder.set_negative_button("К списку", lambda *_: self._history(fragment))
+            builder.show()
+        except Exception as error:
+            self._diagnostic("result_ui", error)
+            self._notice("Не удалось открыть сводку. Повторите через меню чата.")
+
+    def _confirm_delete(self, fragment, result, parent):
+        if self._key(self._snapshot(fragment)) != result["key"]:
+            return
+        builder = AlertDialogBuilder(fragment.getParentActivity())
+        builder.set_title("Удалить сводку?")
+        builder.set_message("Сводка будет удалена с телефона. Сообщения в чате останутся.\n\n" +
+                            self._summary_meta(result))
+        def deleted(_):
+            cached = self.results.get(result["key"])
+            if cached and cached.get("id") == result["id"]:
+                self.results.pop(result["key"], None)
+            parent.dismiss()
+            self._notice("Сводка удалена")
+            self._history(fragment)
+        builder.set_positive_button("Удалить", lambda *_: self._store_task(fragment, result["key"],
+            lambda: self.store.delete(result["key"], result["id"]), deleted))
+        builder.set_negative_button("Отмена", lambda *_: None)
+        builder.show()
+        builder.make_button_red(AlertDialogBuilder.BUTTON_POSITIVE)
+
+    def _sources(self, fragment, result):
+        if self._key(self._snapshot(fragment)) != result["key"]:
+            return
+        ids = sorted(result["sources"])
+        builder = AlertDialogBuilder(fragment.getParentActivity())
+        builder.set_title("Исходные сообщения")
+        builder.set_items([result["sources"][mid] for mid in ids], lambda dialog, which:
+            fragment.scrollToMessageId(ids[which], 0, True, 0, True, 0))
+        builder.show()
+
+    def _copy(self, text):
+        context = ApplicationLoader.applicationContext
+        context.getSystemService(Context.CLIPBOARD_SERVICE).setPrimaryClip(ClipData.newPlainText("Сводка", text))
+        self._notice("Сводка скопирована")
+
+    def _is_visible(self, fragment, snapshot):
+        try:
+            return (get_last_fragment() == fragment and fragment.getParentActivity() and
+                    self._key(self._snapshot(fragment)) == self._key(snapshot))
+        except Exception:
+            return False
+
+    def _fail(self, token, text):
+        if self.pending and self.pending["token"] == token:
+            self._cancel()
+            self._notice(text)
+
+    def _cancel_if(self, token):
+        if self.pending and self.pending["token"] == token:
+            self._cancel()
+
+    def _cancel(self):
+        if self.pending:
+            p = self.pending
+            try:
+                if self.engine:
+                    try:
+                        self.engine.cancel(p["token"])
+                    except Exception:
+                        pass
+                if p["request"]:
+                    try:
+                        ConnectionsManager.getInstance(p["snapshot"].account).cancelRequest(p["request"], True)
+                    except Exception:
+                        pass
+            finally:
+                self._release()
+
+    def _release(self):
+        p, self.pending = self.pending, None
+        if p:
+            if p["timeout"]:
+                self.main.removeCallbacks(p["timeout"])
+            if p["dialog"]:
+                p["dialog"].dismiss()
+            if p["path"]:
+                self._unlink(p["path"])
+
+    @staticmethod
+    def _input_root():
+        return os.path.join(str(ApplicationLoader.applicationContext.getCacheDir().getAbsolutePath()), "local_summary")
+
+    @staticmethod
+    def _unlink(path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+    def _clean_inputs(self):
+        root = self._input_root()
+        if os.path.isdir(root):
+            for name in os.listdir(root):
+                if re.fullmatch(r"[a-f0-9-]{36}\.json", name):
+                    self._unlink(os.path.join(root, name))

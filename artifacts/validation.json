@@ -1,0 +1,24 @@
+{
+  "date": "2026-11-15",
+  "package": "org.telegram.messenger.web",
+  "clientVersion": "13.1.1",
+  "device": "SM-S948B",
+  "pluginVersion": "0.2.0",
+  "enabled": true,
+  "error": null,
+  "temporaryPluginsRemoved": true,
+  "developerModeEnabled": false,
+  "pythonTests": 24,
+  "jvmTests": 7,
+  "sha256": "1611c4a659054c6b7336ed53d5cb70b1ad94f0681744b4ef48cc974c5bb7309c",
+  "archiveChecks": {
+    "nativeMenu": "PASS",
+    "save": "PASS",
+    "pluginReload": "PASS",
+    "deleteCancel": "PASS",
+    "deleteConfirm": "PASS",
+    "deletePersistsAfterReload": "PASS",
+    "wholeAppRestart": "not tested"
+  },
+  "generationRetestedForVersion": false
+}
